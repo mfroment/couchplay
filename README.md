@@ -43,7 +43,9 @@ the screen can still turn off and lock.
 
 ## TV setup (LG)
 
-- Nothing to pair: DLNA works out of the box.
+- Nothing to pair: DLNA works out of the box. The first time, the TV asks whether to allow this
+  computer to connect: choose **Allow** (it remembers). If you chose Deny by mistake, the TV
+  ignores the script; allow the computer again in the TV's device connection settings.
 - To wake the TV from standby from your phone, turn on
   **Settings → General → Devices → External Devices → TV On With Mobile → Turn on via Wi-Fi**.
   The script learns the TV's address the first time it sees the TV on.
