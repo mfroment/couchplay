@@ -1115,6 +1115,17 @@ class Superseded(Exception):
 _play_lock = threading.Lock()
 
 
+def invisible_title(rel):
+    """A title the TV's overlay shows as nothing, different for each file.
+
+    The TV resumes a video where the last one with the same title stopped, so one shared title
+    made every file resume. This is 32 bits of a hash of the path, written with two invisible
+    characters (zero-width space and non-joiner, both blank on the LG overlay). A plain space
+    doesn't work: the TV treats it as empty and shows the URL-encoded file name instead."""
+    h = int(hashlib.sha1(rel.encode("utf-8")).hexdigest(), 16)
+    return "".join("\u200c" if h >> i & 1 else "\u200b" for i in range(32))
+
+
 def _play(rel, full, gen, start_at, paused):
     def check():
         if _play_gen[0] != gen:
@@ -1132,9 +1143,7 @@ def _play(rel, full, gen, start_at, paused):
             'xmlns:dc="http://purl.org/dc/elements/1.1/" '
             'xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
             '<item id="1" parentID="0" restricted="1">'
-            # An invisible title keeps the TV's overlay from showing the file name. Not a plain
-            # space: the TV treats that as empty and shows the (URL-encoded) file name instead.
-            '<dc:title>\u200b</dc:title><upnp:class>object.item.videoItem</upnp:class>'
+            f'<dc:title>{invisible_title(rel)}</dc:title><upnp:class>object.item.videoItem</upnp:class>'
             f'<res protocolInfo="http-get:*:{mime}:{DLNA_FEATURES}" size="{os.path.getsize(full)}">'
             f'{escape(url)}</res></item></DIDL-Lite>')
     log(f"Play on {r.name}: {rel}" + (f" from {hms(start_at)}" if start_at else ""))
@@ -1199,6 +1208,15 @@ def _play(rel, full, gen, start_at, paused):
                 retry(lambda: seek(start_at), "Seek", tries=4, delay=1.5)
             except TVError as e:
                 log("Couldn't jump to the saved position:", e)
+    elif started:
+        # The TV may resume where it last stopped a video it takes for this one: start over.
+        try:
+            p, _ = position(timeout=3)
+            if p > start_at + 5:
+                log(f"The TV started {rel} at {hms(p)} by itself: going back to {hms(start_at)}")
+                retry(lambda: seek(start_at), "Seek", tries=4, delay=1.5)
+        except TVError as e:
+            log("Couldn't go back to the start:", e)
     if paused:
         wait_state(lambda s: s == "PLAYING", 10)
         ensure_paused()
