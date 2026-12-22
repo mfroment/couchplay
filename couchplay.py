@@ -178,8 +178,9 @@ def debug(*a):
 
 CONF_DIR = os.path.join(os.path.expanduser("~"), ".config", "couchplay")
 CFG_PATH = os.path.join(CONF_DIR, "settings.json")
-# tvs: udn -> {name, host, mac}; locations: media folder -> its own settings ({sort})
-CFG = {"tvs": {}, "selected": None, "locations": {}}
+# tvs: udn -> {name, host, mac, used}: the last MAX_TVS used; selected: the TV in use; locations: media folder -> its own settings ({sort, end});
+# jumps: [short, long] seconds of the page's skip buttons
+CFG = {"tvs": {}, "selected": None, "locations": {}, "jumps": None}
 CFG_LOCK = threading.Lock()
 # per media folder, in CONF_DIR/cache/: history: rel path -> {"t": last played (epoch s)}
 # searches: last 5 used, newest first; now: {path, title, pos} of the current video, for resume
@@ -213,7 +214,11 @@ def load_cfg():
     data = read_json(CFG_PATH)
     CFG["tvs"] = dict(data.get("tvs") or {})
     CFG["selected"] = data.get("selected")
+    for u, t in CFG["tvs"].items():  # settings from before the history: the selection is newest
+        t.setdefault("used", 2 if u == CFG["selected"] else 1)
+        t.pop("seen", None)
     CFG["locations"] = dict(data.get("locations") or {})
+    CFG["jumps"] = data.get("jumps")
 
 
 def save_cfg():
@@ -248,6 +253,26 @@ def set_end(mode):
     ls = loc_settings()
     ls["end"] = mode
     ls.pop("loop", None)
+    save_cfg()
+
+
+DEFAULT_JUMPS = [10, 60]
+
+
+def get_jumps():
+    j = CFG.get("jumps")
+    ok = isinstance(j, list) and len(j) == 2 and all(isinstance(x, int) and MIN_JUMP <= x <= 3600 for x in j)
+    return j if ok else list(DEFAULT_JUMPS)
+
+
+def set_jumps(j):
+    try:
+        j = [int(x) for x in j]
+    except (TypeError, ValueError):
+        raise ValueError("jump lengths must be whole seconds")
+    if len(j) != 2 or not all(MIN_JUMP <= x <= 3600 for x in j):
+        raise ValueError(f"jump lengths must be between {MIN_JUMP} s and 1 h")
+    CFG["jumps"] = j
     save_cfg()
 
 
@@ -437,7 +462,8 @@ class TVError(RuntimeError):
         self.code = code  # set when the TV answered (with an error), None if unreachable
 
 
-NO_TV = "TV not found - is it on? (⏻ wakes it)"
+NO_TV = "The TV is off or unreachable (⚙️ to turn it on)"
+CHOOSE_TV = "Several TVs are on: choose one in ⚙️"
 IDLE = ("", "STOPPED", "NO_MEDIA_PRESENT")
 
 
@@ -528,8 +554,14 @@ def describe(loc):
     return Renderer(udn or host, name or host, host, loc, avt, rc) if avt else None
 
 
+MAX_TVS = 5  # TVs kept in the settings: the last ones used
+
+
 def remember(r):
-    t = CFG["tvs"].setdefault(r.udn, {})
+    """Keep a used TV's address current, and learn its MAC (to wake it) while it is on."""
+    t = CFG["tvs"].get(r.udn)
+    if t is None:
+        return
     changed = t.get("name") != r.name or t.get("host") != r.host
     if t.get("host") != r.host:
         t.pop("mac", None)
@@ -544,22 +576,32 @@ def remember(r):
         save_cfg()
 
 
-def scan():
-    global _last_scan
-    _last_scan = time.time()
-    extra = {t["host"] for t in CFG["tvs"].values() if t.get("host")}
+def discover():
+    """The renderers that answer now (takes ~3 s: call it without holding _rlock)."""
+    extra = {t["host"] for t in list(CFG["tvs"].values()) if t.get("host")}
     if ARGS.tv and IP_RE.match(ARGS.tv):
         extra.add(ARGS.tv)
     mine = set(local_ips())
-    seen = set()
+    found = {}
     for loc in ssdp_locations(extra_hosts=extra):
         try:
             r = describe(loc)
         except Exception as e:
             debug(f"Can't read {loc}: {e}")
             continue
-        if not r or r.udn in seen or r.host in mine:  # skip this PC's own renderer
-            continue
+        if r and r.udn not in found and r.host not in mine:  # skip this PC's own renderer
+            found[r.udn] = r
+    return list(found.values())
+
+
+def scan(found=None):
+    """Update RENDERERS from a discover() result (or run one). Call with _rlock held."""
+    global _last_scan
+    _last_scan = time.time()
+    if found is None:
+        found = discover()
+    seen = set()
+    for r in found:
         seen.add(r.udn)
         old = RENDERERS.get(r.udn)
         if not old or old.missed >= 2 or old.loc != r.loc:
@@ -573,53 +615,103 @@ def scan():
                 log(f"  lost renderer: {r.name} ({r.host})")
 
 
+def online():
+    return {u: r for u, r in list(RENDERERS.items()) if r.missed < 2}
+
+
 def pick():
-    online = [r for r in RENDERERS.values() if r.missed < 2]
+    """The selected TV if it is on (None if off: play() wakes it). With no TV selected yet:
+    the --tv match or the only TV that is on becomes the selection; with several, the user picks."""
+    on = online()
     sel = CFG.get("selected")
-    if sel and sel in CFG["tvs"]:
-        return next((r for r in online if r.udn == sel), None)
+    if sel in CFG["tvs"]:
+        return on.get(sel)
+    cands = list(on.values())
     if ARGS.tv:
-        online = [r for r in online if r.host == ARGS.tv or ARGS.tv.lower() in r.name.lower()]
-    online.sort(key=lambda r: (0 if re.search(r"lg|webos", r.name, re.I) else 1, r.name))
-    if not online:
+        cands = [r for r in cands if r.host == ARGS.tv or ARGS.tv.lower() in r.name.lower()]
+    if len(cands) != 1:
         return None
-    CFG["selected"] = online[0].udn  # first TV found becomes the default
-    save_cfg()
-    return online[0]
+    mark_used(cands[0])
+    return cands[0]
+
+
+def _choose():
+    """Set _renderer from pick(). Call with _rlock held."""
+    global _renderer
+    r = pick()
+    if r and (not _renderer or r.udn != _renderer.udn or r.loc != _renderer.loc):
+        log(f"Using TV: {r.name} ({r.host})")
+    _renderer = r
+    return r
 
 
 def get_renderer(refresh=False, min_gap=10.0):
-    global _renderer
     with _rlock:
         if _renderer and not refresh:
             return _renderer
-        if time.time() - _last_scan >= min_gap:  # don't rescan constantly
+        if refresh and time.time() - _last_scan >= min_gap:  # don't rescan constantly
             scan()
-        r = pick()
-        if r and (not _renderer or r.udn != _renderer.udn or r.loc != _renderer.loc):
-            log(f"Using TV: {r.name} ({r.host})")
-        _renderer = r
-        return r
+        return _choose()
+
+
+def rescan():
+    """Look for TVs (when the page's settings are open). Discovery takes ~3 s and runs
+    outside the lock, so TV commands aren't held up by it."""
+    found = discover()
+    with _rlock:
+        scan(found)
+        _choose()
+
+
+def no_tv():
+    if CFG.get("selected") in CFG["tvs"]:
+        return TVError(NO_TV)
+    return TVError(CHOOSE_TV if len(online()) > 1 else "No TV found: turn one on, then ⚙️ ↻")
+
+
+def mark_used(r):
+    """Renderer r becomes the selected TV, first in the history of the last MAX_TVS used."""
+    t = CFG["tvs"].setdefault(r.udn, {})
+    t["used"] = time.time()
+    CFG["selected"] = r.udn
+    for u in sorted(CFG["tvs"], key=lambda u: -CFG["tvs"][u].get("used", 0))[MAX_TVS:]:
+        log(f"Forgetting {CFG['tvs'][u].get('name') or u} (only the last {MAX_TVS} TVs used are kept)")
+        del CFG["tvs"][u]
+    save_cfg()
+    remember(r)  # name, address and MAC
 
 
 def select_tv(udn):
-    global _renderer
-    if udn not in CFG["tvs"]:
-        raise ValueError("unknown TV")
     with _rlock:
-        CFG["selected"] = udn
-        save_cfg()
-        _renderer = pick()
-    NOW.clear()
-    save_now(force=True)
+        r = RENDERERS.get(udn)
+        if r:
+            mark_used(r)
+        elif udn in CFG["tvs"]:  # off: just make it the selection
+            CFG["tvs"][udn]["used"] = time.time()
+            CFG["selected"] = udn
+            save_cfg()
+        else:
+            raise ValueError("unknown TV")
+        changed = udn != (_renderer.udn if _renderer else None)
+        _choose()
+    if changed:
+        NOW.clear()
+        save_now(force=True)
     log(f"Selected TV: {CFG['tvs'][udn].get('name')}")
 
 
 def tv_list():
-    online = {u for u, r in RENDERERS.items() if r.missed < 2}
-    items = sorted(CFG["tvs"].items(), key=lambda kv: kv[1].get("name") or "")
-    return [{"id": u, "name": t.get("name") or t.get("host") or u, "on": u in online,
-             "wake": bool(t.get("mac"))} for u, t in items]
+    """For the settings: the TVs used, last used first, then the others that are on.
+    on: whether it answered the last scan."""
+    def item(u, name):
+        r = RENDERERS.get(u)
+        return {"id": u, "name": name, "on": bool(r and r.missed == 0),
+                "wake": bool(CFG["tvs"].get(u, {}).get("mac"))}
+    used = sorted(CFG["tvs"].items(), key=lambda kv: -kv[1].get("used", 0))
+    others = sorted((r for u, r in online().items() if u not in CFG["tvs"]), key=lambda r: r.name)
+    return {"sel": CFG.get("selected") if CFG.get("selected") in CFG["tvs"] else None,
+            "used": [item(u, t.get("name") or t.get("host") or u) for u, t in used],
+            "others": [item(r.udn, r.name) for r in others]}
 
 
 def soap(service, action, args=(), timeout=5):
@@ -657,7 +749,7 @@ def tv(kind, action, args=(), min_gap=2.0, timeout=5, rescan=True):
     for attempt in ((0, 1) if rescan else (0,)):
         r = get_renderer(refresh=attempt == 1, min_gap=min_gap)
         if not r:
-            raise TVError(NO_TV)
+            raise no_tv()
         svc = r.avt if kind == "avt" else r.rc
         if not svc:
             raise TVError(f"TV doesn't support {action}", 0)
@@ -746,6 +838,8 @@ def wake():
 
 def ensure_tv(wait=45):
     """Return a renderer that answers, waking the TV with Wake-on-LAN if needed."""
+    if not get_renderer() and CFG.get("selected") not in CFG["tvs"] and len(online()) > 1:
+        raise TVError(CHOOSE_TV)  # nothing selected yet: let the user pick
     try:
         tv_state(timeout=3)
         return get_renderer()
@@ -791,7 +885,10 @@ def secs(s):
 
 
 def seek(t):
-    avt("Seek", ("Unit", "REL_TIME"), ("Target", hms(t)))
+    target = hms(t)
+    if t != int(t):  # a keyframe time: the LG C1 takes H:MM:SS.mmm
+        target += f".{int(round((t - int(t)) * 1000)):03d}"
+    avt("Seek", ("Unit", "REL_TIME"), ("Target", target))
 
 
 def seek_any(t):
@@ -825,6 +922,41 @@ def seek_any(t):
 
 
 _seek_lock = threading.Lock()
+_jump_lock = threading.Lock()
+_last_seek = {"to": 0.0, "at": 0.0}  # target and time of the last seek or jump
+
+
+def jump_target(delta):
+    """Where a jump of delta seconds lands. Based on the TV's current position, read now (the
+    page's is up to a poll old), or on the previous target if that jump may not have landed yet,
+    so quick taps add up."""
+    with _jump_lock:
+        now = time.time()
+        s = state_or_none()
+        playing = s == "PLAYING"
+        if now - _last_seek["at"] < 4:
+            base = _last_seek["to"] + (now - _last_seek["at"] if playing else 0)
+        elif s in IDLE + (None,):  # dropped: ▶️/seek resumes from the saved position
+            base = NOW.get("pos") or 0
+        else:
+            try:
+                base = position(timeout=3)[0] + (0.5 if playing else 0)  # whole seconds: halfway
+            except TVError:
+                base = NOW.get("pos") or 0
+        t = max(0.0, base + delta)
+        d = NOW.get("dur") or 0
+        if d:
+            t = min(t, d - 1)
+        kf = keyframes(safe_path(NOW["path"])) if NOW.get("path") else None
+        if kf:
+            k = snap_jump(kf, base, t, delta > 0)
+            t = base if k is None else k + 0.05  # just past it, so the TV doesn't go one back
+            if d:
+                t = min(t, d - 1)
+        else:
+            t = round(t)
+        _last_seek.update(to=t, at=now)  # a tap right after this one builds on it
+        return t
 
 
 def ensure_paused(tries=4):
@@ -929,7 +1061,7 @@ def _box(b, s, e, *path):
     return s, e
 
 
-def mp4_tracks(f, size):
+def mp4_moov(f, size):
     pos, moov = 0, None
     while pos + 8 <= size:  # top level: find moov (at the start or the end of the file)
         f.seek(pos)
@@ -947,6 +1079,11 @@ def mp4_tracks(f, size):
                 moov = f.read(n)
             break
         pos += n
+    return moov
+
+
+def mp4_tracks(f, size):
+    moov = mp4_moov(f, size)
     if not moov:
         return []
     tracks = []
@@ -1002,13 +1139,18 @@ def _elements(b, i, end):
         i += n
 
 
+def _mkv_head(f, pos):
+    """The element at pos: id, data start, size, size unknown."""
+    f.seek(pos)
+    h = f.read(16)
+    eid, i, _ = _vint(h, 0, size=False)
+    n, i, unknown = _vint(h, i)
+    return eid, pos + i, n, unknown
+
+
 def mkv_tracks(f):
     def head(pos):
-        f.seek(pos)
-        h = f.read(16)
-        eid, i, _ = _vint(h, 0, size=False)
-        n, i, unknown = _vint(h, i)
-        return eid, pos + i, n, unknown
+        return _mkv_head(f, pos)
 
     eid, pos, n, _ = head(0)
     if eid != 0x1A45DFA3:  # EBML header
@@ -1052,6 +1194,151 @@ def mkv_tracks(f):
             t.setdefault("rate", 8000)  # the Matroska default
         out.append(t)
     return [t for t in out if "kind" in t]
+
+
+# ---------------------------------------------------------------- keyframes
+# A seek lands on a keyframe: measured on an LG C1 with an MKV whose keyframes are 8.34 s apart,
+# the TV goes to the last keyframe at or before the target (or the next one if it is less than
+# ~0.4 s after). So a jump shorter than the keyframe spacing can land behind where it started.
+# Jumps aim at real keyframes instead, read from the file: MKV Cues, MP4 sync samples (stss).
+
+_kf_cache = {}
+
+
+def keyframes(full):
+    """Sorted keyframe times in seconds, or None (unknown, or every frame is one)."""
+    try:
+        key = (full, os.path.getmtime(full))
+    except OSError:
+        return None
+    if key not in _kf_cache:
+        ext = os.path.splitext(full)[1].lower()
+        kf = None
+        try:
+            with open(full, "rb") as f:
+                if ext in (".mp4", ".m4v", ".mov"):
+                    kf = mp4_keyframes(f, os.fstat(f.fileno()).st_size)
+                elif ext in (".mkv", ".webm"):
+                    kf = mkv_keyframes(f)
+        except Exception as e:
+            debug(f"No keyframe list for {full}: {e!r}")
+        if len(_kf_cache) > 20:
+            _kf_cache.clear()
+        _kf_cache[key] = sorted(set(kf)) if kf and len(kf) > 1 else None
+        if _kf_cache[key]:
+            k = _kf_cache[key]
+            debug(f"{len(k)} keyframes, {(k[-1] - k[0]) / (len(k) - 1):.1f} s apart on average")
+    return _kf_cache[key]
+
+
+def mp4_keyframes(f, size):
+    moov = mp4_moov(f, size)
+    if not moov:
+        return None
+    for typ, s, e in _boxes(moov, 8, len(moov)):
+        mdia = _box(moov, s, e, b"mdia") if typ == b"trak" else None
+        hdlr = mdia and _box(moov, *mdia, b"hdlr")
+        if not hdlr or moov[hdlr[0] + 8:hdlr[0] + 12] != b"vide":
+            continue
+        mdhd = _box(moov, *mdia, b"mdhd")
+        stts = _box(moov, *mdia, b"minf", b"stbl", b"stts")
+        stss = _box(moov, *mdia, b"minf", b"stbl", b"stss")
+        if not (mdhd and stts and stss):
+            return None  # no stss: every frame is a keyframe
+        ms = mdhd[0]
+        scale = int.from_bytes(moov[ms + (20 if moov[ms] == 1 else 12):][:4], "big")
+        u32 = lambda i: int.from_bytes(moov[i:i + 4], "big")
+        sync = [u32(stss[0] + 8 + 4 * i) for i in range(u32(stss[0] + 4))]  # 1-based samples
+        runs = [(u32(stts[0] + 8 + 8 * i), u32(stts[0] + 12 + 8 * i)) for i in range(u32(stts[0] + 4))]
+        out, n, t, ri = [], 1, 0, 0  # walk the sample durations up to each sync sample
+        for want in sync:
+            while ri < len(runs) and n + runs[ri][0] <= want:
+                n += runs[ri][0]
+                t += runs[ri][0] * runs[ri][1]
+                ri += 1
+            if ri >= len(runs):
+                break
+            out.append((t + (want - n) * runs[ri][1]) / scale)
+        return out
+    return None
+
+
+def mkv_keyframes(f):
+    eid, pos, n, _ = _mkv_head(f, 0)
+    if eid != 0x1A45DFA3:
+        return None
+    eid, seg, n, unknown = _mkv_head(f, pos + n)
+    if eid != 0x18538067:
+        return None
+    end = None if unknown else seg + n
+    scale, video, cues, pos = 1000000, None, None, seg
+    while end is None or pos < end:  # header elements, up to the first Cluster
+        eid, data, n, unknown = _mkv_head(f, pos)
+        if eid == 0x1F43B675 or unknown:
+            break
+        if eid in (0x114D9B74, 0x1549A966, 0x1654AE6B, 0x1C53BB6B) and n <= 16 << 20:
+            f.seek(data)
+            b = f.read(n)
+            if eid == 0x114D9B74:  # SeekHead: where the Cues are (often at the end)
+                for sid, ss, se in _elements(b, 0, len(b)):
+                    entry = {i: b[x:y] for i, x, y in _elements(b, ss, se)} if sid == 0x4DBB else {}
+                    if entry.get(0x53AB) == b"\x1c\x53\xbb\x6b" and cues is None:
+                        cues = seg + int.from_bytes(entry.get(0x53AC, b""), "big")
+            elif eid == 0x1549A966:  # Info: TimestampScale
+                for iid, x, y in _elements(b, 0, len(b)):
+                    if iid == 0x2AD7B1:
+                        scale = int.from_bytes(b[x:y], "big")
+            elif eid == 0x1654AE6B:  # Tracks: the video track's number
+                for tid, x, y in _elements(b, 0, len(b)):
+                    t = {i: b[p:q] for i, p, q in _elements(b, x, y)} if tid == 0xAE else {}
+                    if int.from_bytes(t.get(0x83, b""), "big") == 1 and video is None:
+                        video = int.from_bytes(t.get(0xD7, b""), "big")
+            else:
+                cues = pos
+        pos = data + n
+    if cues is None:
+        return None
+    eid, data, n, _ = _mkv_head(f, cues)
+    if eid != 0x1C53BB6B or n > 64 << 20:
+        return None
+    f.seek(data)
+    b = f.read(n)
+    out = []
+    for pid, x, y in _elements(b, 0, len(b)):
+        if pid != 0xBB:  # CuePoint
+            continue
+        t, tracks = None, set()
+        for cid, p, q in _elements(b, x, y):
+            if cid == 0xB3:  # CueTime
+                t = int.from_bytes(b[p:q], "big")
+            elif cid == 0xB7:  # CueTrackPositions
+                tracks |= {int.from_bytes(b[i:j], "big") for k, i, j in _elements(b, p, q) if k == 0xF7}
+        if t is not None and (video is None or video in tracks):
+            out.append(t * scale / 1e9)
+    return out
+
+
+JUMP_SLACK = 1.5  # a jump may fall this much short of its step, to stay on a nearer keyframe
+MIN_JUMP = 5  # seconds: shorter steps are refused, they'd mostly hit the same keyframe
+
+
+def snap_jump(kf, base, target, forward):
+    """The keyframe to aim at for a jump from base to target: the first one at least the step
+    minus JUMP_SLACK away. Near the ends of the file, the last one that still moves (None:
+    nowhere to go)."""
+    if forward:
+        past = [k for k in kf if k >= target - JUMP_SLACK]
+        rest = [k for k in kf if k > base + 0.5]
+        return past[0] if past else (rest[-1] if rest else None)
+    before = [k for k in kf if k <= target + JUMP_SLACK]
+    rest = [k for k in kf if k < base - 0.5]
+    return before[-1] if before else (rest[0] if rest else None)
+
+
+def snap_seek(kf, t):
+    """Where the TV lands for a seek to t: the last keyframe at or before it (see above)."""
+    before = [k for k in kf if k <= t + 0.3]
+    return before[-1] if before else t
 
 
 _play_gen = [0]  # bumped by every play(): an older play's check then stands down
@@ -1135,7 +1422,7 @@ def _play(rel, full, gen, start_at, paused):
     loaded_at = [0.0]
     r = ensure_tv()
     if not r:
-        raise TVError(NO_TV)
+        raise no_tv()
     url = f"http://{local_ip(r.host)}:{ARGS.port}/media/{urllib.parse.quote(rel)}"
     mime = mime_for(full)
     title = os.path.splitext(os.path.basename(full))[0]
@@ -1257,8 +1544,15 @@ def control(action, value=None):
         finally:
             NOW.clear()
             save_now(force=True)
-    elif action == "seek":
-        t = max(0.0, float(value))
+    elif action in ("seek", "jump"):
+        if action == "jump":
+            t = jump_target(float(value))
+        else:  # slider: aim at the keyframe the TV will land on, so the bar shows the truth
+            t = max(0.0, float(value))
+            kf = keyframes(safe_path(NOW["path"])) if NOW.get("path") else None
+            if kf:
+                t = snap_seek(kf, t) + 0.05
+        _last_seek.update(to=t, at=time.time())
         try:
             seek_any(t)
         except TVError:
@@ -1269,6 +1563,7 @@ def control(action, value=None):
         NOW["pos"] = t
         if STATUS["data"].get("state"):
             STATUS["data"] = dict(STATUS["data"], pos=int(t))  # don't wait for the next poll
+        return {"pos": t}
     elif action == "volume":
         v = max(0, min(100, int(value)))
         rc("SetVolume", ("DesiredVolume", v))
@@ -1287,9 +1582,10 @@ def control(action, value=None):
 
 
 def status():
-    sel = CFG.get("selected")
-    out = {"title": NOW.get("title"), "tvs": tv_list(), "sel": sel, "end": get_end(),
-           "tv": (CFG["tvs"].get(sel) or {}).get("name", "") if sel else ""}
+    r = _renderer
+    sel = r.udn if r else None
+    t = CFG["tvs"].get(CFG.get("selected")) or {}
+    out = {"title": NOW.get("title"), "sel": sel, "end": get_end(), "tv": r.name if r else t.get("name", "")}
     try:
         st = tv_state(min_gap=10, timeout=3)
         p, d = position(min_gap=10, timeout=3)
@@ -1311,7 +1607,7 @@ def status():
         NOW["near_end"] = False  # it reached the end by itself: play it again
         threading.Thread(target=replay, args=(NOW["path"],), daemon=True).start()
     r = _renderer
-    out.update(tv=r.name if r else out["tv"], state=st, pos=p, dur=d, vol=vol,
+    out.update(tv=r.name if r else out["tv"], sel=r.udn if r else None, state=st, pos=p, dur=d, vol=vol,
                resume=bool(NOW.get("path")) and st in IDLE)
     return out
 
@@ -1499,6 +1795,10 @@ class Handler(BaseHTTPRequestHandler):
             elif u.path == "/api/search":
                 sort = q.get("sort", [None])[0]
                 self._json({"sort": get_sort(sort), "items": search(q.get("q", [""])[0], sort)})
+            elif u.path == "/api/settings":
+                self._json({"jumps": get_jumps()})
+            elif u.path == "/api/tvs":
+                self._json(tv_list())
             elif u.path == "/api/status":
                 self._json(get_status())
             else:
@@ -1523,6 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
                 res = control(body["action"], body.get("value"))
             elif self.path == "/api/select-tv":
                 select_tv(body["id"])
+                res = tv_list()
             elif self.path == "/api/searches":
                 res = {"items": add_search(body.get("q"))}
             elif self.path == "/api/settings":
@@ -1530,10 +1831,17 @@ class Handler(BaseHTTPRequestHandler):
                     set_sort(body["sort"])
                 if "end" in body:
                     set_end(body["end"])
+                if "jumps" in body:
+                    set_jumps(body["jumps"])
+                res = {"jumps": get_jumps()}
+            elif self.path == "/api/quit":
+                log("Stopping: asked from the page")
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
             elif self.path == "/api/reindex":
                 threading.Thread(target=build_index, daemon=True).start()
             elif self.path == "/api/rescan-tv":
-                get_renderer(refresh=True, min_gap=0)
+                rescan()
+                res = tv_list()
             else:
                 return self._json({"error": "not found"}, 404)
             out = {"ok": True}
@@ -1632,11 +1940,10 @@ li:active{background:#222}
 #player{position:fixed;left:0;right:0;bottom:0;background:#1a1a1a;border-top:1px solid #333;padding:10px 14px calc(env(safe-area-inset-bottom) + 10px)}
 #top{display:flex;gap:8px;align-items:center}
 #title{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#tvsel{max-width:45%;background:var(--btn);color:#fff;border:1px solid var(--btnb);border-radius:8px;padding:4px 6px;font-size:16px}
 button.sm{flex:0 0 48px}
 button.on{background:var(--acc);border-color:var(--acc)}
 #sub{font-size:12px;color:var(--mut);margin:2px 0 4px;min-height:15px}
-#msg{font-size:12px;color:#ff9f0a;min-height:15px}
+.msg{font-size:12px;color:#ff9f0a;min-height:15px}
 input[type=range]{width:100%;margin:6px 0 0;accent-color:var(--acc)}
 #seek.pending{accent-color:#ff9f0a}
 #times{display:flex;justify-content:space-between;font-size:12px;color:var(--mut)}
@@ -1644,21 +1951,47 @@ input[type=range]{width:100%;margin:6px 0 0;accent-color:var(--acc)}
 button{flex:1;padding:12px 0;font-size:18px;border:1px solid var(--btnb);border-radius:10px;background:var(--btn);color:#fff;font-weight:600}
 button:active{background:var(--btna)}
 #vol{flex:1;text-align:center;color:var(--mut);font-size:14px}
+#set{position:fixed;inset:0;z-index:5;background:var(--bg);overflow-y:auto;padding:calc(env(safe-area-inset-top) + 10px) 16px calc(env(safe-area-inset-bottom) + 24px)}
+#set .hd{display:flex;align-items:center;justify-content:space-between}
+#set .hd b{font-size:22px}
+#set .hd button{flex:0 0 auto;padding:8px 16px;font-size:16px}
+#set h3{margin:26px 0 8px;font-size:13px;font-weight:600;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}
+#set .row{margin-top:0}
+#tvsel{flex:1;min-width:0;padding:11px 8px;font-size:16px;border:1px solid var(--btnb);border-radius:10px;background:var(--btn);color:#fff}
+.note{font-size:13px;color:var(--mut);margin:8px 2px 0}
+.jl{display:flex;align-items:center;gap:10px;margin-bottom:8px;padding:6px 6px 6px 14px;background:var(--card);border-radius:10px}
+.jl span{flex:1}
+.jl input{width:90px;padding:8px;font-size:16px;text-align:right;border:1px solid var(--btnb);border-radius:8px;background:var(--btn);color:#fff}
+button.danger{background:#5c1d1d;border-color:#ff453a;color:#ff6961}
+button:disabled{opacity:.45}
 </style></head><body>
 <header><div id="qwrap"><input id="q" type="search" placeholder="Search by name" autocomplete="off" autocorrect="off" autocapitalize="off" enterkeyhint="search"><button id="clr" hidden aria-label="Clear search">✕</button></div><div id="recent" hidden></div><div id="bar"><div id="crumbs"></div><button id="sort">⇅ Name</button></div></header>
 <ul id="list"></ul>
 <div id="player">
- <div id="top"><div id="title">Nothing playing</div><select id="tvsel" hidden></select></div>
- <div id="sub"></div><div id="msg"></div>
+ <div id="top"><div id="title">Nothing playing</div></div>
+ <div id="sub"></div><div id="msg" class="msg"></div>
  <input id="seek" type="range" min="0" max="0" value="0" step="1">
  <div id="times"><span id="pos">0:00</span><span id="dur">0:00</span></div>
- <div class="row"><button data-a="seek" data-d="-60">⏪1m</button><button data-a="seek" data-d="-10">⏪10s</button><button id="pp" data-a="toggle">▶️</button><button data-a="seek" data-d="10">10s⏩</button><button data-a="seek" data-d="60">1m⏩</button></div>
- <div class="row"><button class="sm" data-a="wake" title="Wake the TV">⏻</button><button class="sm" data-a="stop">⏹</button><button class="sm" id="end" data-a="end" title="At the end: stop / pause / repeat">🔁</button><button data-a="vdown">🔉</button><span id="vol">vol –</span><button data-a="vup">🔊</button></div>
+ <div class="row"><button data-a="seek" data-j="-1"></button><button data-a="seek" data-j="-0"></button><button id="pp" data-a="toggle">▶️</button><button data-a="seek" data-j="0"></button><button data-a="seek" data-j="1"></button></div>
+ <div class="row"><button class="sm" data-a="settings" title="Settings">⚙️</button><button class="sm" data-a="stop">⏹</button><button class="sm" id="end" data-a="end" title="At the end: stop / pause / repeat">🔁</button><button data-a="vdown">🔉</button><span id="vol">vol –</span><button data-a="vup">🔊</button></div>
+</div>
+<div id="set" hidden>
+ <div class="hd"><b>Settings</b><button id="setx">Done</button></div><div class="msg"></div>
+ <h3>TV</h3>
+ <div class="row"><select id="tvsel"></select><button id="tvscan" class="sm" title="Look for TVs that are on">↻</button></div>
+ <div class="row" style="margin-top:8px"><button id="tvon">⏻ Turn on the TV</button></div>
+ <p class="note" id="tvnote"></p>
+ <h3>Skip buttons</h3>
+ <label class="jl"><span>Short jump</span><input id="j0" type="number" inputmode="numeric" min="5" max="3600"> s</label>
+ <label class="jl"><span>Long jump</span><input id="j1" type="number" inputmode="numeric" min="5" max="3600"> s</label>
+ <h3>Server</h3>
+ <div class="row"><button id="quit" class="danger">Stop the server</button></div>
+ <p class="note">To start it again, run couchplay on the computer.</p>
 </div>
 <script>
 const $=s=>document.querySelector(s);
-let cur="",st={},seeking=false,msgT,pend=null;  // pend: {pos,at} of a seek the TV may not report yet
-function curPos(){if(pend)return pend.pos+(st.state=="PLAYING"?(Date.now()-pend.at)/1000:0);return st.pos||0}
+let cur="",st={},stAt=0,seeking=false,msgT,pend=null;  // pend: {pos,at} of a seek the TV may not report yet
+function curPos(){const run=(p,at)=>p+(st.state=="PLAYING"?(Date.now()-at)/1000:0);return pend?run(pend.pos,pend.at):run(st.pos||0,stAt)}
 async function seekTo(t){t=Math.max(0,Math.round(t));if(st.dur)t=Math.min(t,st.dur-1);pend={pos:t,at:Date.now()};showPos(t);await ctl("seek",t)}
 function showPos(t){sk.value=t;$("#pos").textContent=fmt(t);sk.classList.toggle("pending",!!pend)}  // orange until the TV confirms
 const fmt=t=>{t=Math.max(0,t|0);const h=t/3600|0,m=(t%3600)/60|0,s=t%60;return(h?h+":"+String(m).padStart(2,"0"):m)+":"+String(s).padStart(2,"0")};
@@ -1667,7 +2000,7 @@ const ago=t=>{const s=Date.now()/1000-t;return s<3600?Math.max(1,s/60|0)+"m ago"
 let sort="";
 const sortQ=()=>sort?"&sort="+sort:"";
 function setSort(m){sort=m||"name";$("#sort").textContent="⇅ "+(sort=="recent"?"Recent":"Name")}
-function msg(t,ms=6000){$("#msg").textContent=t;clearTimeout(msgT);msgT=setTimeout(()=>$("#msg").textContent="",ms)}
+function msg(t,ms=6000){const set=m=>document.querySelectorAll(".msg").forEach(e=>e.textContent=m);set(t);clearTimeout(msgT);msgT=setTimeout(()=>set(""),ms)}
 async function api(url,body){const o=body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{};
  const r=await fetch(url,o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.statusText);return j}
 function row(it,showPath){
@@ -1719,27 +2052,68 @@ async function playFile(it){const n=++playSeq;$("#title").textContent=it.name;ms
 const ctl=(action,value)=>api("/api/control",{action,value}).then(j=>{if(j.msg)msg(j.msg);return j}).catch(e=>{msg(e.message);return {}});
 document.querySelectorAll("button[data-a]").forEach(b=>b.onclick=async()=>{const a=b.dataset.a;
  if(a=="toggle"){if(st.state!="PLAYING"&&st.resume)msg("Resuming (waking the TV if needed)…",90000);await ctl(st.state=="PLAYING"?"pause":"play")}
- else if(a=="seek")await seekTo(curPos()+ +b.dataset.d);
+ else if(a=="seek"){const j=b.dataset.j,d=(j[0]=="-"?-1:1)*J[+j.slice(-1)];  // the server works out the target from the TV's position
+  let t=Math.max(0,curPos()+d);if(st.dur)t=Math.min(t,st.dur-1);pend={pos:t,at:Date.now()};showPos(t);
+  const r=await ctl("jump",d);if(r.pos!=null){pend={pos:r.pos,at:Date.now()};showPos(r.pos)}}
+ else if(a=="settings"){openSet();return}
  else if(a=="stop")await ctl("stop");
- else if(a=="wake"){msg("Waking TV…");await ctl("wake")}
  else if(a=="end"){const v=ENDS[(ENDS.indexOf(st.end||"stop")+1)%3];st.end=v;showEnd();
   try{await api("/api/settings",{end:v});msg(ENDMSG[v])}catch(e){msg(e.message)}}
  else{const j=await ctl("volstep",a=="vup"?2:-2);if(j.vol!=null)$("#vol").textContent="vol "+j.vol}
  poll()});
 const ENDS=["stop","pause","loop"],ENDMSG={stop:"At the end: stop",pause:"At the end: pause on the last frame",loop:"At the end: play again (repeat)"};
 function showEnd(){const e=$("#end"),m=st.end||"stop";e.textContent=m=="pause"?"⏸":"🔁";e.classList.toggle("on",m!="stop");e.title=ENDMSG[m]}
-let tvsKey="";
-function tvs(list,sel){const k=JSON.stringify([list,sel]);if(k==tvsKey)return;tvsKey=k;const s=$("#tvsel");
- s.hidden=list.length<2;s.replaceChildren(...list.map(t=>{const o=document.createElement("option");o.value=t.id;o.textContent=t.name+(t.on?"":" (off)");o.selected=t.id==sel;return o}))}
-$("#tvsel").onchange=async e=>{try{await api("/api/select-tv",{id:e.target.value});msg("Switched TV")}catch(err){msg(err.message)}tvsKey="";poll()};
+// settings screen (#settings in the address, so the back gesture closes it)
+let J=[10,60];
+const lab=t=>t%60?(t>60?(t/60|0)+":"+String(t%60).padStart(2,"0"):t+"s"):t/60+"m";  // 10s, 1m, 1:30
+function showJumps(){document.querySelectorAll("button[data-j]").forEach(b=>{const j=b.dataset.j,t=lab(J[+j.slice(-1)]);b.textContent=j[0]=="-"?"⏪"+t:t+"⏩"});
+ [0,1].forEach(i=>{const e=$("#j"+i);if(document.activeElement!==e)e.value=J[i]})}
+api("/api/settings").then(j=>{J=j.jumps;showJumps()}).catch(()=>showJumps());
+showJumps();
+let pushed=false;
+function openSet(){if(location.hash!="#settings"){pushed=true;location.hash="settings"}else showSet()}
+let scanT=null,scanned=false,TV={used:[],others:[],sel:null};
+function showSet(){const on=location.hash=="#settings";$("#set").hidden=!on;
+ clearInterval(scanT);scanT=null;
+ if(!on){pushed=false;return}
+ api("/api/settings").then(j=>{J=j.jumps;showJumps()}).catch(()=>{});
+ scanned=false;api("/api/tvs").then(tvs).catch(()=>{});
+ scanTVs();scanT=setInterval(()=>{if(!document.hidden)scanTVs()},15000)}  // only while the settings are open
+window.addEventListener("hashchange",showSet);
+$("#setx").onclick=()=>{if(pushed){pushed=false;history.back()}else history.replaceState(null,"",location.pathname),showSet()};
+let scanning=false;
+async function scanTVs(){if(scanning)return;scanning=true;const b=$("#tvscan");b.disabled=true;b.textContent="…";
+ try{const j=await api("/api/rescan-tv",{});scanned=true;tvs(j)}catch(e){msg(e.message)}
+ scanning=false;b.disabled=false;b.textContent="↻"}
+$("#tvscan").onclick=scanTVs;
+function tvs(j){TV=j;const s=$("#tvsel"),mark=t=>scanned?(t.on?"  ● on":"  ○ off"):"";
+ const opt=(t)=>{const o=document.createElement("option");o.value=t.id;o.textContent=t.name+mark(t);o.selected=t.id==j.sel;return o};
+ const grp=(label,list)=>{const g=document.createElement("optgroup");g.label=label;g.append(...list.map(opt));return g};
+ const parts=[];
+ if(!j.sel){const o=document.createElement("option");o.textContent=j.used.length+j.others.length?"Choose a TV…":"No TV found yet";o.disabled=o.selected=true;o.value="";parts.push(o)}
+ if(j.used.length)parts.push(grp("Last used",j.used));
+ if(j.others.length)parts.push(grp("Other TVs that are on",j.others));
+ s.replaceChildren(...parts);
+ const cur=j.used.find(t=>t.id==j.sel),on=$("#tvon"),note=$("#tvnote");
+ on.disabled=!cur||!cur.wake||(scanned&&cur.on);
+ on.textContent=cur&&scanned&&cur.on?"✓ "+cur.name+" is on":"⏻ Turn on "+(cur?cur.name:"the TV");
+ note.textContent=!j.used.length&&!j.others.length?"Turn a TV on, then tap ↻.":cur&&!cur.wake?"Its network address isn't known yet, so it can't be turned on from here: turn it on with its remote once.":""}
+$("#tvsel").onchange=async e=>{try{tvs(await api("/api/select-tv",{id:e.target.value}));msg("Using this TV")}catch(err){msg(err.message)}poll()};
+$("#tvon").onclick=async()=>{await ctl("wake");setTimeout(scanTVs,8000)};
+[0,1].forEach(i=>$("#j"+i).onchange=async e=>{const v=Math.round(+e.target.value);
+ if(!(v>=5&&v<=3600)){msg("Use 5 to 3600 seconds");showJumps();return}
+ const n=J.slice();n[i]=v;try{J=(await api("/api/settings",{jumps:n})).jumps;showJumps();msg("Saved")}catch(err){msg(err.message)}});
+$("#quit").onclick=async()=>{if(!confirm("Stop the couchplay server? The page stops working until it is started again on the computer."))return;
+ try{await api("/api/quit",{});document.body.innerHTML='<div class="empty">Server stopped.<br>Start couchplay on the computer to use this page again.</div>'}
+ catch(e){msg(e.message)}};
 const sk=$("#seek");
 sk.oninput=()=>{seeking=true;$("#pos").textContent=fmt(sk.value)};
 sk.onchange=async()=>{seeking=false;await seekTo(+sk.value);poll()};
 async function poll(){
- try{st=await api("/api/status");const idle=!st.state||st.state=="STOPPED"||st.state=="NO_MEDIA_PRESENT";
+ try{st=await api("/api/status");stAt=Date.now();const idle=!st.state||st.state=="STOPPED"||st.state=="NO_MEDIA_PRESENT";
   $("#title").textContent=idle&&!st.resume?"Nothing playing":(st.title||"Playing");
   $("#sub").textContent=(st.tv||"TV")+" · "+(st.error||(st.state||"").toLowerCase().replace(/_/g," "))+(idle&&st.resume?" · ▶️ resumes":"");
-  tvs(st.tvs||[],st.sel);showEnd();
+  showEnd();
   $("#pp").textContent=st.state=="PLAYING"?"⏸":"▶️";
   if(pend&&(Math.abs((st.pos||0)-curPos())<=3||Date.now()-pend.at>5000))pend=null;  // TV caught up
   sk.max=st.dur||0;if(!seeking)showPos(curPos())
@@ -1747,7 +2121,7 @@ async function poll(){
  catch(e){$("#sub").textContent=e.message}}
 async function loop(){await poll();setTimeout(loop,document.hidden?10000:2000)}
 let start="";try{start=localStorage.getItem("dir")||""}catch(e){}
-load(start);loop();
+load(start);loop();showSet();
 </script></body></html>"""
 
 
@@ -1770,15 +2144,16 @@ def main():
         CFG["selected"] = None  # pick() chooses the --tv match
     keep_awake()
     threading.Thread(target=index_loop, daemon=True).start()
-    threading.Thread(target=get_renderer, daemon=True).start()
+    threading.Thread(target=rescan, daemon=True).start()  # find the selected TV
     threading.Thread(target=monitor, daemon=True).start()
     srv = Server(("0.0.0.0", ARGS.port), Handler)
     print(f"Serving {ROOT}\nOpen http://{local_ip()}:{ARGS.port} on your phone")
     try:
-        srv.serve_forever()
+        srv.serve_forever()  # until Ctrl+C or the page's "Stop the server"
     except KeyboardInterrupt:
         pass
     finally:
+        srv.server_close()
         save_cache()  # the playing position is saved at most every 15 s: write the latest
 
 
